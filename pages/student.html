@@ -60,6 +60,10 @@
   .st-remark { padding:11px 13px; border-left:3px solid var(--brass,#b08d57); background:rgba(0,0,0,.035); margin:8px 0; border-radius:0 8px 8px 0; }
   .st-remark time { display:block; font-size:.78rem; opacity:.68; margin-bottom:4px; }
   .st-placeholder { font-size:2rem; }
+  .st-tc-card { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; padding:12px 14px; border:1px solid var(--ink,#ddd); border-radius:var(--radius-md,8px); }
+  .st-tc-card p { margin:0; }
+  .st-tc-card small { display:block; opacity:.7; margin-top:3px; }
+  .st-tc-actions { display:flex; gap:8px; flex-wrap:wrap; }
   @media(max-width:620px) {
     .st-profile-head { align-items:flex-start; flex-wrap:wrap; }
     .st-avatar { width:82px; height:82px; flex-basis:82px; }
@@ -117,6 +121,7 @@
       <label><input type="checkbox" class="roster-column" value="section" checked /> Section</label>
       <label><input type="checkbox" class="roster-column" value="class" checked /> Class</label>
       <label><input type="checkbox" class="roster-column" value="mobile_no" checked /> Mobile No.</label>
+      <label><input type="checkbox" class="roster-column" value="tc_status" checked /> TC status</label>
     </div>
     <p>Add a custom blank column for writing notes on the downloaded list. Set its heading, for example “Remark”.</p>
     <button class="btn btn-primary st-add-column" type="button" id="addBlankColumnBtn">+ Add a blank column</button>
@@ -146,9 +151,32 @@ const CLASS_LABELS = {
 const MONTH_NAMES = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
 const GRADE_SCALE = [[90,"AA"],[80,"A+"],[60,"A"],[45,"B+"],[35,"B"],[25,"C"],[0,"D"]];
 const PHOTO_BUCKET = "student-photos";
+const TC_BUCKET = "student-tc";
 const $ = id => document.getElementById(id);
 const money = value => "₹" + Number(value || 0).toLocaleString("en-IN", { minimumFractionDigits:2, maximumFractionDigits:2 });
 const displayValue = value => value == null || value === "" ? "—" : String(value);
+const tcStatusText = student => !student || !student.tc_submitted ? "Not submitted" : (student.tc_path ? "Submitted (file uploaded)" : "Submitted");
+
+async function openStudentTc(path, regNo, download) {
+  try {
+    const ext = (path.split(".").pop() || "pdf");
+    const options = download ? { download: `TC_${regNo}.${ext}` } : undefined;
+    const win = download ? null : window.open("about:blank", "_blank");
+    const { data, error } = await supabaseClient.storage.from(TC_BUCKET).createSignedUrl(path, 3600, options);
+    if (error) { if (win) win.close(); throw error; }
+    if (download) {
+      const a = document.createElement("a");
+      a.href = data.signedUrl; a.download = `TC_${regNo}.${ext}`;
+      document.body.appendChild(a); a.click(); a.remove();
+    } else if (win) {
+      win.location.href = data.signedUrl;
+    } else {
+      window.location.href = data.signedUrl;
+    }
+  } catch (error) {
+    showToast("Could not open TC: " + (error.message || String(error)), "error");
+  }
+}
 
 async function init() {
   myAccess = await getMyAccess(PAGE_ID);
@@ -235,7 +263,7 @@ async function fetchRoster() {
     const selectedSection = $("rosterSection").value;
     rosterStudents = await fetchAll(() => {
       let query = supabaseClient.from("student_master")
-        .select("reg_no,name,father_name,class,mobile_no,roll_no,section,status")
+        .select("reg_no,name,father_name,class,mobile_no,roll_no,section,status,tc_submitted,tc_path")
         .eq("class", classValue).order("reg_no");
       if (!includeInactive) query = query.eq("status", "active");
       if (selectedSection) query = query.eq("section", selectedSection);
@@ -273,7 +301,8 @@ function selectedRosterColumns() {
       father_name:"Father's name",
       section:"Section",
       class:"Class",
-      mobile_no:"Mobile No."
+      mobile_no:"Mobile No.",
+      tc_status:"TC status"
     }[input.value]
   }));
   document.querySelectorAll(".st-blank-column").forEach(row => {
@@ -288,6 +317,7 @@ function rosterCell(student, column, index) {
   if (column.key === "serial") return String(index + 1);
   if (column.key === "name") return student.name || "";
   if (column.key === "class") return CLASS_LABELS[student.class] || student.class || "";
+  if (column.key === "tc_status") return tcStatusText(student);
   return column.key ? (student[column.key] || "") : "";
 }
 
@@ -630,6 +660,19 @@ function renderProfile(student, feeMaster, receipts, remarks, examData, feeSumma
     </div>
     <h3>Student information</h3>
     <dl class="st-detail-grid">${studentDetails.map(([label,value]) => `<div class="st-detail"><dt>${escapeHtml(label)}</dt><dd>${escapeHtml(displayValue(value))}</dd></div>`).join("")}</dl>
+    <section class="st-section" style="margin-top:0;">
+      <h3>Transfer Certificate (TC)</h3>
+      <div class="st-tc-card">
+        <div>
+          <p><strong>TC status:</strong> ${escapeHtml(student.tc_submitted ? "Submitted" : "Not submitted")}</p>
+          ${student.tc_submitted && !student.tc_path ? `<small>TC file not uploaded yet — it can be added from Admission → Edit.</small>` : ""}
+        </div>
+        ${student.tc_submitted && student.tc_path ? `<div class="st-tc-actions">
+          <button class="btn btn-ghost btn-sm" type="button" id="viewTcBtn">👁 View TC</button>
+          <button class="btn btn-ghost btn-sm" type="button" id="downloadTcBtn">⬇ Download TC</button>
+        </div>` : ""}
+      </div>
+    </section>
     <section class="st-section">
       <h3>Fee and payment details</h3>
       <p>Current fee session: <strong>${escapeHtml(feeSummary.currentSession)}</strong>. Due includes monthly and admission/readmission balances across recorded sessions.</p>
@@ -667,6 +710,11 @@ function renderProfile(student, feeMaster, receipts, remarks, examData, feeSumma
         <time>${escapeHtml(formatDateTime(row.recorded_at))}</time><div>${escapeHtml(row.remark_text)}</div>
       </article>`).join("") : `<p>No remarks have been added.</p>`}</div>
     </section>`;
+
+  if (student.tc_submitted && student.tc_path) {
+    $("viewTcBtn").addEventListener("click", () => openStudentTc(student.tc_path, student.reg_no, false));
+    $("downloadTcBtn").addEventListener("click", () => openStudentTc(student.tc_path, student.reg_no, true));
+  }
 
   if (myAccess.canEdit) {
     $("editStudentBtn").addEventListener("click", () => openStudentEdit(student));
