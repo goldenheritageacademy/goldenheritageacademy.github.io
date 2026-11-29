@@ -171,9 +171,18 @@ function sessionForClass(klass, date = new Date()){
   if(parseInt(klass,10)>=10){const start=date.getMonth()>=3?year:year-1;return `${start}-${String(start+1).slice(-2)}`;}
   return String(year);
 }
+function normalizeSession(klass, session){
+  // Accepts "2025", "2025-26", "2025-2026", numbers; returns the canonical form for the class, or null if unusable.
+  const m = String(session==null?"":session).match(/(\d{4})/);
+  if(!m) return null;
+  const start = Number(m[1]);
+  return parseInt(klass,10)>=10 ? `${start}-${String(start+1).slice(-2)}` : String(start);
+}
 function sessionMonths(klass, session){
-  if(parseInt(klass,10)>=10){const start=Number(String(session).slice(0,4));return [...monthsBetweenInclusive(start,4,start,12),...monthsBetweenInclusive(start+1,1,start+1,3)];}
-  const year=Number(session);return monthsBetweenInclusive(year,1,year,12);
+  const norm = normalizeSession(klass, session) || sessionForClass(klass);
+  const start = Number(norm.slice(0,4));
+  if(parseInt(klass,10)>=10){return [...monthsBetweenInclusive(start,4,start,12),...monthsBetweenInclusive(start+1,1,start+1,3)];}
+  return monthsBetweenInclusive(start,1,start,12);
 }
 function getAcademicWindow(klass, today){
   const year = today.getFullYear();
@@ -192,9 +201,10 @@ function getMonthlyRate(y,m, monthlyRatesSorted){
 }
 function computeMonthlyLedger(student, monthlyRates, monthlyReceipts, today){
   const monthlyRatesSorted = [...monthlyRates].sort((a,b)=> new Date(a.recorded_at)-new Date(b.recorded_at));
-  const session = student.academic_session || sessionForClass(student.class,today);
+  const session = normalizeSession(student.class, student.academic_session) || sessionForClass(student.class,today);
   const allMonths = sessionMonths(student.class,session);
-  const start = new Date(student.reactivated_at || student.admission_date);
+  let start = new Date(student.reactivated_at || student.admission_date);
+  if (isNaN(start)) start = new Date(0);
   const end = (student.status === "deactivated" && student.deactivate_date) ? new Date(student.deactivate_date) : today;
   const sessionStart=new Date(allMonths[0].y,allMonths[0].m-1,1), activeStart=start>sessionStart?start:sessionStart;
   const billedEnd=end<today?end:today;
@@ -204,7 +214,7 @@ function computeMonthlyLedger(student, monthlyRates, monthlyReceipts, today){
     const billed=new Date(y,m,0)>=activeStart&&new Date(y,m-1,1)<=billedEnd;
     ledger[ymKey(y,m)]={y,m,rate,status:"inactive",due:0,paid:0,billed};
   }
-  for(const r of monthlyReceipts.filter(r=>(r.target_session||session)===session)){
+  for(const r of monthlyReceipts.filter(r=>(normalizeSession(student.class,r.target_session)||session)===session)){
     let remaining=receiptTotal(r);const months=Array.isArray(r.for_months)?r.for_months:[];
     if(!months.length){pool+=remaining;continue;}
     for(const key of months){const mo=ledger[key];if(!mo||remaining<=0)continue;const applied=Math.min(mo.rate-mo.paid,remaining);mo.paid+=applied;remaining-=applied;}
@@ -245,12 +255,14 @@ function computeAdmissionLedger(feeMasterRows, receipts){
   return { charged, paid, due: Math.max(0, charged-paid) };
 }
 function getSessionDueBreakdown(student, feeMaster, receipts, today){
+  const ns=v=>normalizeSession(student.class,v);
+  const current=ns(student.academic_session)||sessionForClass(student.class,today);
   const sessions=[...new Set([...(student.previous_sessions||[]),student.academic_session,
-    ...feeMaster.map(r=>r.academic_session),...receipts.map(r=>r.target_session)].filter(Boolean))].sort();
+    ...feeMaster.map(r=>r.academic_session),...receipts.map(r=>r.target_session)].map(ns).filter(Boolean).concat(current))].sort();
   return sessions.map(session=>{
-    const fm=feeMaster.filter(r=>!r.academic_session||r.academic_session===session);
-    const rc=receipts.filter(r=>!r.target_session||r.target_session===session);
-    const historical=session!==student.academic_session;
+    const fm=feeMaster.filter(r=>!r.academic_session||ns(r.academic_session)===session);
+    const rc=receipts.filter(r=>!r.target_session||ns(r.target_session)===session);
+    const historical=session!==current;
     const ledger=computeMonthlyLedger({...student,academic_session:session,
       reactivated_at:historical?null:student.reactivated_at,
       status:historical&&student.deactivate_date?"deactivated":student.status},fm.filter(r=>r.type==="monthly"),rc.filter(r=>r.fee_type==="monthly"),today);
@@ -374,15 +386,15 @@ async function showStudentReport(student) {
   ]);
 
   const breakdown=getSessionDueBreakdown(student,feeMaster||[],receipts||[],new Date());
-  const selectedSession=student.academic_session||sessionForClass(student.class);
-  const monthlyRates = (feeMaster||[]).filter(r=>r.type==="monthly"&&(!r.academic_session||r.academic_session===selectedSession));
-  const monthlyReceipts = (receipts||[]).filter(r=>r.fee_type==="monthly"&&(!r.target_session||r.target_session===selectedSession));
-  const admissionReceipts = (receipts||[]).filter(r=>r.fee_type==="admission_readmission"&&(!r.target_session||r.target_session===selectedSession));
+  const selectedSession=normalizeSession(student.class,student.academic_session)||sessionForClass(student.class);
+  const monthlyRates = (feeMaster||[]).filter(r=>r.type==="monthly"&&(!r.academic_session||normalizeSession(student.class,r.academic_session)===selectedSession));
+  const monthlyReceipts = (receipts||[]).filter(r=>r.fee_type==="monthly"&&(!r.target_session||normalizeSession(student.class,r.target_session)===selectedSession));
+  const admissionReceipts = (receipts||[]).filter(r=>r.fee_type==="admission_readmission"&&(!r.target_session||normalizeSession(student.class,r.target_session)===selectedSession));
   const otherReceipts = (receipts||[]).filter(r=>r.fee_type==="other");
 
   const today = new Date();
   const mLed = computeMonthlyLedger({...student,academic_session:selectedSession}, monthlyRates, monthlyReceipts, today);
-  const aLed = computeAdmissionLedger((feeMaster||[]).filter(r=>!r.academic_session||r.academic_session===selectedSession), admissionReceipts);
+  const aLed = computeAdmissionLedger((feeMaster||[]).filter(r=>!r.academic_session||normalizeSession(student.class,r.academic_session)===selectedSession), admissionReceipts);
   const previousDue=breakdown.filter(row=>row.session!==selectedSession&&(row.monthlyDue+row.admissionDue)>0);
   const previousTotal=previousDue.reduce((sum,row)=>sum+row.monthlyDue+row.admissionDue,0);
   const otherTotal = otherReceipts.reduce((s,r)=>s+receiptTotal(r),0);
@@ -567,7 +579,8 @@ async function generateClasswise() {
   const rows = students.map(s => {
     const fm = (feeMaster||[]).filter(r=>r.student_reg_no===s.reg_no);
     const rc = (receipts||[]).filter(r=>r.student_reg_no===s.reg_no);
-    const sessions = getSessionDueBreakdown(s,fm,rc,today);
+    let sessions=[];
+    try { sessions = getSessionDueBreakdown(s,fm,rc,today); } catch(e){ console.warn("Skipping student", s.reg_no, e); }
     const monthlyDue=sessions.reduce((sum,row)=>sum+row.monthlyDue,0);
     const admDue=sessions.reduce((sum,row)=>sum+row.admissionDue,0);
     const received = rc.reduce((sum,r)=>sum+receiptTotal(r),0);
@@ -677,8 +690,11 @@ async function generateMonthwise() {
   for (const s of students) {
     const fm = (feeMaster||[]).filter(r=>r.student_reg_no===s.reg_no);
     const studentReceipts=(receipts||[]).filter(r=>r.student_reg_no===s.reg_no);
-    const sessionLedgers=getSessionDueBreakdown(s,fm,studentReceipts,today);
-    const entry=sessionLedgers.map(row=>row.ledger.ledgerByKey[key]).find(Boolean);
+    let sessionLedgers;
+    try { sessionLedgers=getSessionDueBreakdown(s,fm,studentReceipts,today); }
+    catch(e){ console.warn("Skipping student", s.reg_no, e); continue; }
+    const entries=sessionLedgers.map(row=>row.ledger.ledgerByKey[key]).filter(Boolean);
+    const entry=entries.find(e=>e.status!=="inactive")||entries[0];
     if (!entry) continue; // month not in this student's active range at all -> not applicable, skip from table
     dueRows.push({ s, status: entry.status, due: entry.due, rate: entry.rate });
     if (entry.status === "due" || entry.status === "partial") totalDueThisMonth += entry.due;
@@ -696,7 +712,7 @@ async function generateMonthwise() {
   const byType = { monthly:0, admission_readmission:0, other:0 };
   let cashSum=0, bankSum=0, phonepeSum=0, discountSum=0;
   collected.forEach(r=>{
-    byType[r.fee_type] += receiptTotal(r);
+    byType[r.fee_type] = (byType[r.fee_type]||0) + receiptTotal(r);
     cashSum += Number(r.amount_cash); bankSum += Number(r.amount_bank);
     phonepeSum += Number(r.amount_phonepe); discountSum += Number(r.discount);
   });
