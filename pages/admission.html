@@ -27,6 +27,7 @@
   .photo-tab-btn { padding: 8px 14px; border: 1px solid var(--ink, #ccc); border-radius: var(--radius-md, 8px); background: transparent; cursor: pointer; }
   .photo-tab-btn.active { background: var(--brass, #4CAF50); color: #fff; border-color: transparent; }
   .student-photo-thumb { width: 52px; height: 52px; border-radius: 50%; object-fit: cover; }
+  .tc-links { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 6px; }
 </style>
 </head>
 <body>
@@ -125,6 +126,18 @@
             <input class="input" type="file" id="aPhoto" accept="image/*" capture="environment" />
             <small>Images are compressed before upload.</small>
           </div>
+          <div class="field">
+            <label for="aTcSubmitted">Is TC submitted?</label>
+            <select class="input" id="aTcSubmitted">
+              <option value="no">No</option>
+              <option value="yes">Yes</option>
+            </select>
+          </div>
+          <div class="field" id="aTcFileWrap" style="display:none;">
+            <label for="aTcFile">Upload TC (optional)</label>
+            <input class="input" type="file" id="aTcFile" accept=".pdf,image/*" />
+            <small>PDF or image, max 10 MB. You can also upload it later by editing the student.</small>
+          </div>
           <div class="field" style="grid-column: 1 / -1;">
             <label for="aRemark">Remark (optional)</label>
             <input class="input" id="aRemark" />
@@ -136,7 +149,7 @@
       <hr style="margin:22px 0; opacity:.3;" />
 
       <h3>Bulk Admission (Excel)</h3>
-      <p>Download the template, fill it, then upload it back.</p>
+      <p>Download the template, fill it, then upload it back. The optional <strong>tc_submitted</strong> column takes Yes or No (blank = No). TC files can't be uploaded through Excel — add them later from the student's Edit form.</p>
       <div class="adm-bulk-row">
         <button class="btn btn-ghost" id="aTemplateBtn">⬇ Download Template</button>
         <input type="file" id="aBulkFile" accept=".xlsx,.xls" />
@@ -280,7 +293,7 @@
     <!-- ================= BULK UPDATE ================= -->
     <section id="tab-bulkupdate" class="adm-section card">
       <h3>Bulk Student Update</h3>
-      <p>Update <strong>Gender, Roll No, Section and Remark</strong> for a whole class at once. All four fields are optional — a blank cell is saved as empty.</p>
+      <p>Update <strong>Gender, Roll No, Section, TC submitted and Remark</strong> for a whole class at once. All fields are optional — a blank cell is saved as empty (TC submitted blank = No).</p>
 
       <div class="adm-filter-row">
         <div class="field">
@@ -308,7 +321,7 @@
 
       <ol style="margin:0 0 12px 18px; line-height:1.7;">
         <li>Select a class and download the Excel — it lists every active student with their current values.</li>
-        <li>Fill or edit Gender (Male / Female), Roll No, Section and Remark. Don't change the Reg No column.</li>
+        <li>Fill or edit Gender (Male / Female), Roll No, Section, TC submitted (Yes / No) and Remark. Don't change the Reg No column.</li>
         <li>Upload the file below. Only rows that actually changed are saved.</li>
       </ol>
 
@@ -341,6 +354,7 @@ async function init() {
   setupTabs();
   document.getElementById("admissionForm").addEventListener("submit", onAdmissionSubmit);
   document.getElementById("aClass").addEventListener("change", () => updateSessionOptions("aClass", "aSession"));
+  document.getElementById("aTcSubmitted").addEventListener("change", toggleAdmissionTcFile);
   document.getElementById("rClass").addEventListener("change", () => updateSessionOptions("rClass", "rSession"));
   updateSessionOptions("aClass", "aSession");
   updateSessionOptions("rClass", "rSession");
@@ -407,6 +421,77 @@ function setupTabs() {
 }
 
 const STUDENT_PHOTO_BUCKET = "student-photos";
+
+// ---------------------------------------------------------------------
+// Transfer Certificate (TC) helpers
+// ---------------------------------------------------------------------
+const TC_BUCKET = "student-tc";
+const TC_MAX_BYTES = 10 * 1024 * 1024;
+
+function tcStatusText(s) {
+  if (!s || !s.tc_submitted) return "Not submitted";
+  return s.tc_path ? "Submitted (file uploaded)" : "Submitted";
+}
+
+function parseYesNo(v) {
+  const t = String(v ?? "").trim().toLowerCase();
+  if (!t || ["no", "n", "false", "0"].includes(t)) return { value: false };
+  if (["yes", "y", "true", "1"].includes(t)) return { value: true };
+  return { error: `Invalid tc_submitted "${v}" (use Yes or No)` };
+}
+
+function validateTcFile(file) {
+  const okType = file.type === "application/pdf" || file.type.startsWith("image/") || /\.pdf$/i.test(file.name);
+  if (!okType) throw new Error("TC must be a PDF or an image.");
+  if (file.size > TC_MAX_BYTES) throw new Error("TC file must be smaller than 10 MB.");
+}
+
+async function uploadStudentTc(file) {
+  validateTcFile(file);
+  const nameExt = (file.name.split(".").pop() || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+  const ext = file.type === "application/pdf" ? "pdf" : (nameExt || "jpg");
+  const path = `${myAccess.profile.user_id}/${crypto.randomUUID()}.${ext}`;
+  const { error } = await supabaseClient.storage.from(TC_BUCKET).upload(path, file, {
+    contentType: file.type || "application/octet-stream",
+    cacheControl: "3600",
+    upsert: false
+  });
+  if (error) throw new Error(error.message);
+  return path;
+}
+
+async function removeStudentTc(path) {
+  if (!path) return null;
+  const { error } = await supabaseClient.storage.from(TC_BUCKET).remove([path]);
+  return error ? error.message : null;
+}
+
+async function openStudentTc(path, regNo, download) {
+  try {
+    const ext = (path.split(".").pop() || "pdf");
+    const options = download ? { download: `TC_${regNo}.${ext}` } : undefined;
+    const win = download ? null : window.open("about:blank", "_blank");
+    const { data, error } = await supabaseClient.storage.from(TC_BUCKET).createSignedUrl(path, 3600, options);
+    if (error) { if (win) win.close(); throw error; }
+    if (download) {
+      const a = document.createElement("a");
+      a.href = data.signedUrl; a.download = `TC_${regNo}.${ext}`;
+      document.body.appendChild(a); a.click(); a.remove();
+    } else if (win) {
+      win.location.href = data.signedUrl;
+    } else {
+      window.location.href = data.signedUrl;
+    }
+  } catch (error) {
+    showToast("Could not open TC: " + (error.message || error), "error");
+  }
+}
+
+function toggleAdmissionTcFile() {
+  const yes = document.getElementById("aTcSubmitted").value === "yes";
+  document.getElementById("aTcFileWrap").style.display = yes ? "" : "none";
+  if (!yes) document.getElementById("aTcFile").value = "";
+}
 
 async function compressStudentPhoto(file) {
   if (!file || !file.type.startsWith("image/")) throw new Error("Choose an image file.");
@@ -575,7 +660,7 @@ async function onPhotoListChange(event) {
 // Shared insert helper: creates the student row + the two initial
 // fee_master history rows (admission, monthly).
 // ---------------------------------------------------------------------
-async function insertNewStudent({ regNo, name, father, mobile, klass, admDate, academicSession, admFee, monFee, remark, gender, section, rollNo, photoFile }) {
+async function insertNewStudent({ regNo, name, father, mobile, klass, admDate, academicSession, admFee, monFee, remark, gender, section, rollNo, photoFile, tcSubmitted, tcFile }) {
   const { data: existing } = await supabaseClient
     .from("student_master").select("reg_no").eq("reg_no", regNo).maybeSingle();
   if (existing) return { error: `Reg No "${regNo}" already exists.` };
@@ -585,17 +670,26 @@ async function insertNewStudent({ regNo, name, father, mobile, klass, admDate, a
     try { photoPath = await uploadStudentPhoto(photoFile); }
     catch (error) { return { error: `Image upload failed: ${error.message}` }; }
   }
+  let tcPath = null;
+  if (tcSubmitted && tcFile) {
+    try { tcPath = await uploadStudentTc(tcFile); }
+    catch (error) {
+      await removeStudentPhoto(photoPath);
+      return { error: `TC upload failed: ${error.message}` };
+    }
+  }
   const student = {
     reg_no: regNo, name, father_name: father, mobile_no: mobile, class: klass,
     academic_session: academicSession || currentAcademicSession(klass),
     admission_date: admDate, status: "active", is_readmission: false, remark: remark || null,
     gender: gender || null, section: section || null, roll_no: rollNo || null,
     photo_path: photoPath,
+    tc_submitted: !!tcSubmitted, tc_path: tcPath,
     recorded_by: myAccess.profile.user_id, recorded_at: new Date().toISOString()
   };
   const { error: sErr } = await supabaseClient.from("student_master").insert(student);
   if (sErr) {
-    const cleanupError = await removeStudentPhoto(photoPath);
+    const cleanupError = [await removeStudentPhoto(photoPath), await removeStudentTc(tcPath)].filter(Boolean).join(" ");
     return { error: [sErr.message, cleanupError ? `Uploaded image cleanup failed: ${cleanupError}` : ""].filter(Boolean).join(" ") };
   }
   await logAudit("student_master", regNo, "insert", null, student);
@@ -639,7 +733,9 @@ async function onAdmissionSubmit(e) {
     gender: document.getElementById("aGender").value.trim(),
     section: document.getElementById("aSection").value.trim(),
     rollNo: document.getElementById("aRoll").value.trim(),
-    photoFile: document.getElementById("aPhoto").files[0] || null
+    photoFile: document.getElementById("aPhoto").files[0] || null,
+    tcSubmitted: document.getElementById("aTcSubmitted").value === "yes",
+    tcFile: document.getElementById("aTcSubmitted").value === "yes" ? (document.getElementById("aTcFile").files[0] || null) : null
   });
 
   btn.disabled = false; btn.textContent = orig;
@@ -647,6 +743,7 @@ async function onAdmissionSubmit(e) {
   if (result.error) { showToast("Admission failed: " + result.error, "error"); return; }
   showToast("Student admitted.", "success");
   document.getElementById("admissionForm").reset();
+  toggleAdmissionTcFile();
   document.getElementById("aDate").value = new Date().toISOString().slice(0,10);
 }
 
@@ -761,8 +858,8 @@ async function onReadmissionSubmit() {
 // Bulk upload — Admission
 // ---------------------------------------------------------------------
 function downloadAdmissionTemplate() {
-  const headers = ["reg_no","name","father_name","class","mobile_no","admission_date","academic_session","admission_fee","monthly_fee","gender","section","roll_no","remark"];
-  const sample = ["2026001","Student Name","Father Name","10","9876543210","2026-07-01","2026-27","5000","1200","Male","A","23","optional"];
+  const headers = ["reg_no","name","father_name","class","mobile_no","admission_date","academic_session","admission_fee","monthly_fee","gender","section","roll_no","tc_submitted","remark"];
+  const sample = ["2026001","Student Name","Father Name","10","9876543210","2026-07-01","2026-27","5000","1200","Male","A","23","No","optional"];
   const ws = XLSX.utils.aoa_to_sheet([headers, sample]);
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, "Admission");
@@ -780,6 +877,8 @@ async function onBulkAdmissionUpload() {
   for (const row of rows) {
     const regNo = String(row.reg_no || "").trim();
     if (!regNo) continue;
+    const tc = parseYesNo(row.tc_submitted);
+    if (tc.error) { fail++; errors.push(`${regNo}: ${tc.error}`); continue; }
     const result = await insertNewStudent({
       regNo,
       name: String(row.name || "").trim(),
@@ -793,7 +892,8 @@ async function onBulkAdmissionUpload() {
       remark: row.remark ? String(row.remark).trim() : "",
       gender: row.gender ? String(row.gender).trim() : "",
       section: row.section ? String(row.section).trim() : "",
-      rollNo: row.roll_no ? String(row.roll_no).trim() : ""
+      rollNo: row.roll_no ? String(row.roll_no).trim() : "",
+      tcSubmitted: tc.value
     });
     if (result.error) { fail++; errors.push(`${regNo}: ${result.error}`); } else { ok++; }
   }
@@ -872,12 +972,12 @@ function normalizeExcelDate(val) {
 // ---------------------------------------------------------------------
 // Bulk update — gender / roll no / section / remark for a whole class
 // ---------------------------------------------------------------------
-const BU_FIELDS = ["gender", "roll_no", "section", "remark"];
+const BU_FIELDS = ["gender", "roll_no", "section", "tc_submitted", "remark"];
 
 async function fetchClassStudents(klass) {
   const { data, error } = await supabaseClient
     .from("student_master")
-    .select("reg_no,name,class,gender,roll_no,section,remark,status")
+    .select("reg_no,name,class,gender,roll_no,section,remark,status,tc_submitted,tc_path")
     .eq("class", klass).eq("status", "active");
   if (error) return { error: error.message };
   data.sort((a, b) => {
@@ -902,20 +1002,21 @@ async function downloadBulkUpdateSheet() {
   if (!res.data.length) { showToast("No active students in this class.", "error"); return; }
 
   const label = CLASS_LABELS[klass] || klass;
-  const headers = ["reg_no", "name", "class", "gender", "roll_no", "section", "remark"];
+  const headers = ["reg_no", "name", "class", "gender", "roll_no", "section", "tc_submitted", "remark"];
   const aoa = [headers, ...res.data.map(s => [
     String(s.reg_no), s.name || "", label,
-    s.gender || "", s.roll_no != null ? String(s.roll_no) : "", s.section || "", s.remark || ""
+    s.gender || "", s.roll_no != null ? String(s.roll_no) : "", s.section || "", s.tc_submitted ? "Yes" : "No", s.remark || ""
   ])];
   const ws = XLSX.utils.aoa_to_sheet(aoa);
-  ws["!cols"] = [{ wch: 14 }, { wch: 28 }, { wch: 18 }, { wch: 10 }, { wch: 10 }, { wch: 10 }, { wch: 36 }];
+  ws["!cols"] = [{ wch: 14 }, { wch: 28 }, { wch: 18 }, { wch: 10 }, { wch: 10 }, { wch: 10 }, { wch: 14 }, { wch: 36 }];
 
   const info = XLSX.utils.aoa_to_sheet([
     ["Bulk Student Update — instructions"],
-    ["Edit only: gender, roll_no, section, remark."],
+    ["Edit only: gender, roll_no, section, tc_submitted, remark."],
     ["Do not change reg_no (it identifies the student). name and class are for reference only."],
     ["gender: Male or Female (or leave blank)."],
-    ["Any of the four fields may be left blank — a blank cell clears that value for the student."],
+    ["tc_submitted: Yes or No (blank = No). A student who already has a TC file uploaded cannot be set to No here — use the Edit form."],
+    ["Any of these fields may be left blank — a blank cell clears that value for the student."],
     ["Rows for students outside the selected class are rejected."]
   ]);
   info["!cols"] = [{ wch: 95 }];
@@ -983,6 +1084,15 @@ async function onBulkUpdateUpload() {
     for (const f of BU_FIELDS) {
       if (!hasCol(f)) continue;               // column absent → leave field untouched
       let val;
+      if (f === "tc_submitted") {
+        const t = parseYesNo(row.tc_submitted);
+        if (t.error) { rowErr = t.error; break; }
+        if (!t.value && student.tc_submitted && student.tc_path) {
+          rowErr = "a TC file is uploaded — set TC submitted to No from the Edit form (this deletes the file)"; break;
+        }
+        if (t.value !== !!student.tc_submitted) patch[f] = t.value;
+        continue;
+      }
       if (f === "gender") {
         const g = normalizeGender(row.gender);
         if (g.error) { rowErr = g.error; break; }
@@ -1065,6 +1175,7 @@ async function loadList() {
       <td>${escapeHtml(s.gender || '—')}</td>
       <td>${escapeHtml(s.section || '—')}</td>
       <td>${escapeHtml(s.roll_no || '—')}</td>
+      <td>${escapeHtml(tcStatusText(s))}</td>
       <td>${escapeHtml(formatDateTime(s.admission_date))}</td>
       <td>${statusBadge(s.status)}</td>
       <td>
@@ -1084,7 +1195,7 @@ async function loadList() {
       <table class="data">
         <thead><tr>
           <th>Reg No</th><th>Name</th><th>Father</th><th>Class</th><th>Session</th><th>Mobile</th>
-          <th>Gender</th><th>Section</th><th>Roll No</th>
+          <th>Gender</th><th>Section</th><th>Roll No</th><th>TC</th>
           <th>Admission Date</th><th>Status</th><th></th>
         </tr></thead>
         <tbody>${rows}</tbody>
@@ -1141,6 +1252,22 @@ async function openEditModal(regNo) {
       <div class="field"><label for="ePhoto">Student Image (optional)</label>
         <input class="input" type="file" id="ePhoto" accept="image/*" capture="environment" />
         <small>Choosing a new image replaces and deletes the old one.</small></div>
+      <div class="field"><label for="eTcSubmitted">Is TC submitted?</label>
+        <select class="input" id="eTcSubmitted">
+          <option value="no" ${!existing.tc_submitted ? 'selected' : ''}>No</option>
+          <option value="yes" ${existing.tc_submitted ? 'selected' : ''}>Yes</option>
+        </select></div>
+      <div id="eTcWrap" style="display:${existing.tc_submitted ? 'block' : 'none'};">
+        ${existing.tc_path ? `<div class="field"><label>Uploaded TC</label>
+          <div class="tc-links">
+            <button type="button" class="btn btn-ghost btn-sm" id="eTcView">👁 View</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="eTcDownload">⬇ Download</button>
+          </div></div>` : ''}
+        <div class="field"><label for="eTcFile">${existing.tc_path ? 'Replace TC (optional)' : 'Upload TC (optional)'}</label>
+          <input class="input" type="file" id="eTcFile" accept=".pdf,image/*" />
+          <small>PDF or image, max 10 MB.${existing.tc_path ? ' Choosing a new file replaces and deletes the old one.' : ''}</small></div>
+      </div>
+      <div class="field-error" id="eTcRemoveNote" style="display:none;">Setting this to No will delete the uploaded TC file.</div>
       <div class="field"><label>Admission Fee</label>
         <input class="input" type="number" min="0" step="0.01" id="eAdmFee" value="${latestAdm ? latestAdm.amount : ''}" /></div>
       <div class="field"><label>Monthly Fee</label>
@@ -1154,6 +1281,17 @@ async function openEditModal(regNo) {
     `,
     onOpen: () => {
       document.getElementById("eSaveBtn").onclick = () => saveEdit(regNo);
+      const syncTc = () => {
+        const yes = document.getElementById("eTcSubmitted").value === "yes";
+        document.getElementById("eTcWrap").style.display = yes ? "block" : "none";
+        document.getElementById("eTcRemoveNote").style.display = (!yes && existing.tc_path) ? "block" : "none";
+        if (!yes) { const f = document.getElementById("eTcFile"); if (f) f.value = ""; }
+      };
+      document.getElementById("eTcSubmitted").onchange = syncTc;
+      const viewBtn = document.getElementById("eTcView");
+      if (viewBtn) viewBtn.onclick = () => openStudentTc(existing.tc_path, regNo, false);
+      const dlBtn = document.getElementById("eTcDownload");
+      if (dlBtn) dlBtn.onclick = () => openStudentTc(existing.tc_path, regNo, true);
       document.getElementById("eClass").onchange = () => {
         const selected = document.getElementById("eSession").value;
         const klass = document.getElementById("eClass").value;
@@ -1195,6 +1333,21 @@ async function saveEdit(regNo) {
     catch (error) { showToast("Image upload failed: " + error.message, "error"); return; }
     updated.photo_path = stagedPhotoPath;
   }
+  const tcSubmitted = document.getElementById("eTcSubmitted").value === "yes";
+  const tcFile = tcSubmitted ? (document.getElementById("eTcFile").files[0] || null) : null;
+  let stagedTcPath = null;
+  updated.tc_submitted = tcSubmitted;
+  if (tcFile) {
+    try { stagedTcPath = await uploadStudentTc(tcFile); }
+    catch (error) {
+      await removeStudentPhoto(stagedPhotoPath);
+      showToast("TC upload failed: " + error.message, "error"); return;
+    }
+    updated.tc_path = stagedTcPath;
+  } else if (!tcSubmitted && existing.tc_path) {
+    updated.tc_path = null;
+  }
+  const cleanupStaged = async () => [await removeStudentPhoto(stagedPhotoPath), await removeStudentTc(stagedTcPath)].filter(Boolean).join(" ");
   const newAdm = document.getElementById("eAdmFee").value.trim();
   const newMon = document.getElementById("eMonFee").value.trim();
 
@@ -1206,17 +1359,19 @@ async function saveEdit(regNo) {
   const { data: sRows, error } = await supabaseClient
     .from("student_master").update(updated).eq("reg_no", regNo).select();
   if (error) {
-    const cleanupError = await removeStudentPhoto(stagedPhotoPath);
+    const cleanupError = await cleanupStaged();
     showToast("Update failed: " + [error.message, cleanupError ? `Uploaded image cleanup failed: ${cleanupError}` : ""].filter(Boolean).join(" "), "error");
     resetBtn(); return;
   }
   if (!sRows || sRows.length === 0) {
-    const cleanupError = await removeStudentPhoto(stagedPhotoPath);
+    const cleanupError = await cleanupStaged();
     showToast("Update blocked: no student row changed (check permissions/RLS)." + (cleanupError ? ` Uploaded image cleanup failed: ${cleanupError}` : ""), "error");
     resetBtn(); return;
   }
   await logAudit("student_master", regNo, "update", existing, updated);
   const photoCleanupError = stagedPhotoPath ? await cleanupReplacedPhoto(existing.photo_path, stagedPhotoPath) : null;
+  const oldTcToRemove = existing.tc_path && (stagedTcPath || !tcSubmitted) ? existing.tc_path : null;
+  const tcCleanupError = oldTcToRemove ? await removeStudentTc(oldTcToRemove) : null;
 
   // 2) fees — update latest row of that type, or insert one if none exists
   async function saveFee(type, rawVal) {
@@ -1249,9 +1404,13 @@ async function saveEdit(regNo) {
   const r2 = await saveFee("monthly", newMon);
   if (r2.error) { showToast(r2.error, "error"); resetBtn(); return; }
 
-  showToast(photoCleanupError
-    ? `Student updated, but the old image could not be deleted: ${photoCleanupError}`
-    : "Student updated.", photoCleanupError ? "error" : "success");
+  const cleanupMsgs = [
+    photoCleanupError ? `the old image could not be deleted: ${photoCleanupError}` : "",
+    tcCleanupError ? `the old TC file could not be deleted: ${tcCleanupError}` : ""
+  ].filter(Boolean);
+  showToast(cleanupMsgs.length
+    ? `Student updated, but ${cleanupMsgs.join("; ")}`
+    : "Student updated.", cleanupMsgs.length ? "error" : "success");
   closeModal();
   await loadList();
 }
