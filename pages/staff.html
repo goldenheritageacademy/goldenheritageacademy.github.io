@@ -118,10 +118,13 @@
         <input class="input" id="asJoin" type="date" />
         <div class="field-error" id="asJoinErr">Joining date is required.</div>
       </div>
-      <div class="field">
+      <div class="field" id="asSalaryField">
         <label for="asSalary">Starting salary</label>
         <input class="input" id="asSalary" type="number" step="0.01" />
         <div class="field-error" id="asSalaryErr">Starting salary is required.</div>
+      </div>
+      <div class="field" id="asGuestNote" style="display:none;">
+        <p style="font-size:0.9em;opacity:0.85;margin:0;">Guest lecturers have no fixed salary. Whatever amount is paid in a month is recorded at payment time.</p>
       </div>
       <div class="field">
         <label for="asRemark">Remark (optional)</label>
@@ -138,7 +141,7 @@
       <p style="font-size:0.9em;opacity:0.85;">
         Columns: <code>staff_name</code>, <code>mobile_no</code>, <code>staff_type</code> (teaching / non_teaching / guest),
         <code>department</code>, <code>joining_date</code> (YYYY-MM-DD or DD/MM/YYYY), <code>salary</code>, <code>remark</code>.
-        Name, joining date and salary are required. Departments that don't exist yet are created automatically.
+        Name and joining date are required. Salary is required except for guest lecturers (leave it blank). Departments that don't exist yet are created automatically.
         Rows with errors and duplicates (same name + mobile) are skipped.
       </p>
       <div class="bulk-actions">
@@ -202,7 +205,7 @@ async function init() {
   document.getElementById("sheetSort").onchange = renderSalarySheet;
   document.getElementById("hidePaidChk").onchange = renderSalarySheet;
 
-  document.getElementById("asType").onchange = () => populateDeptDropdown("asDept", document.getElementById("asType").value);
+  document.getElementById("asType").onchange = () => { populateDeptDropdown("asDept", document.getElementById("asType").value); toggleSalaryField(); };
   document.getElementById("asDeptAddLink").onclick = () => openDepartmentModal(document.getElementById("asType").value, "asDept");
   document.getElementById("asSaveBtn").onclick = saveNewStaff;
 
@@ -217,6 +220,7 @@ async function init() {
 
   await loadDepartments();
   populateDeptDropdown("asDept", document.getElementById("asType").value);
+  toggleSalaryField();
   await loadStaffList();
 }
 
@@ -272,13 +276,22 @@ function openDepartmentModal(currentStaffType, targetSelectId) {
 }
 
 // ---------------- Add staff ----------------
+// Guest lecturers have no fixed salary, so the salary field is hidden for them
+function toggleSalaryField() {
+  const isGuest = document.getElementById("asType").value === "guest";
+  document.getElementById("asSalaryField").style.display = isGuest ? "none" : "";
+  document.getElementById("asGuestNote").style.display = isGuest ? "" : "none";
+  if (isGuest) document.getElementById("asSalaryErr").classList.remove("show");
+}
+
 async function saveNewStaff() {
   const name = document.getElementById("asName").value.trim();
   const mobile = document.getElementById("asMobile").value.trim();
   const staffType = document.getElementById("asType").value;
   const deptId = document.getElementById("asDept").value || null;
   const joinDate = document.getElementById("asJoin").value;
-  const salary = parseFloat(document.getElementById("asSalary").value);
+  const isGuest = staffType === "guest";
+  const salary = isGuest ? 0 : parseFloat(document.getElementById("asSalary").value);
   const remark = document.getElementById("asRemark").value.trim();
 
   let hasError = false;
@@ -286,8 +299,9 @@ async function saveNewStaff() {
   if (!name) hasError = true;
   document.getElementById("asJoinErr").classList.toggle("show", !joinDate);
   if (!joinDate) hasError = true;
-  document.getElementById("asSalaryErr").classList.toggle("show", isNaN(salary));
-  if (isNaN(salary)) hasError = true;
+  const salaryMissing = !isGuest && isNaN(salary);
+  document.getElementById("asSalaryErr").classList.toggle("show", salaryMissing);
+  if (salaryMissing) hasError = true;
   if (hasError) return;
 
   const btn = document.getElementById("asSaveBtn");
@@ -302,11 +316,14 @@ async function saveNewStaff() {
   if (staffErr) { showToast("Failed to add staff: " + staffErr.message, "error"); btn.disabled = false; btn.innerHTML = "Add staff"; return; }
   await logAudit("staff", staffRow.staff_id, "insert", null, staffRecord);
 
-  const effMonth = joinDate.slice(0, 7) + "-01";
-  const salaryRecord = await withAuditStamp({ staff_id: staffRow.staff_id, salary_amount: salary, effective_month: effMonth }, { isNew: true });
-  const { data: salRow, error: salErr } = await supabaseClient.from("staff_salary_history").insert(salaryRecord).select().single();
-  if (salErr) { showToast("Staff added, but starting salary failed: " + salErr.message, "error"); }
-  else { await logAudit("staff_salary_history", salRow.salary_history_id, "insert", null, salaryRecord); }
+  // guest lecturers have no fixed salary -> no salary history row
+  if (!isGuest) {
+    const effMonth = joinDate.slice(0, 7) + "-01";
+    const salaryRecord = await withAuditStamp({ staff_id: staffRow.staff_id, salary_amount: salary, effective_month: effMonth }, { isNew: true });
+    const { data: salRow, error: salErr } = await supabaseClient.from("staff_salary_history").insert(salaryRecord).select().single();
+    if (salErr) { showToast("Staff added, but starting salary failed: " + salErr.message, "error"); }
+    else { await logAudit("staff_salary_history", salRow.salary_history_id, "insert", null, salaryRecord); }
+  }
 
   showToast("Staff added.", "success");
   btn.disabled = false; btn.innerHTML = "Add staff";
@@ -420,6 +437,7 @@ async function openStaffDetailModal(staffId) {
   if (error) { showToast("Failed to load salary history: " + error.message, "error"); return; }
 
   const canEdit = myAccess.level === "full";
+  const isGuest = staffRow.staff_type === "guest";
 
   openModal({
     title: staffRow.staff_name,
@@ -431,6 +449,7 @@ async function openStaffDetailModal(staffId) {
       <p><strong>Remark:</strong> ${escapeHtml(staffRow.remark || "-")}</p>
       <p><strong>Status:</strong> ${statusBadge(staffRow.is_active ? "active" : "deactivated")}</p>
       ${!staffRow.is_active && staffEndDate(staffRow) ? `<p><strong>Deactivated on:</strong> ${fmtDate(staffEndDate(staffRow))}</p>` : ""}
+      ${isGuest ? `<p><strong>Salary:</strong> Not fixed. Guest lecturers are paid whatever amount is given each month.</p>` : `
       <h4 style="margin-top:16px;">Salary history</h4>
       <div class="table-wrap">
         <table class="data">
@@ -439,17 +458,18 @@ async function openStaffDetailModal(staffId) {
             ${(history || []).map(h => `<tr><td>${h.effective_month}</td><td>${h.salary_amount}</td></tr>`).join("") || '<tr><td colspan="2">No salary recorded.</td></tr>'}
           </tbody>
         </table>
-      </div>
+      </div>`}
     `,
     footHtml: canEdit ? `
       <button class="btn btn-ghost" data-close>Close</button>
-      <button class="btn btn-accent" id="detChangeSalaryBtn">Change salary</button>
+      ${isGuest ? "" : '<button class="btn btn-accent" id="detChangeSalaryBtn">Change salary</button>'}
       <button class="btn btn-primary" id="detEditBtn">Edit</button>
       <button class="btn btn-danger" id="detDeactivateBtn">${staffRow.is_active ? "Deactivate" : "Reactivate"}</button>
     ` : `<button class="btn btn-ghost" data-close>Close</button>`,
     onOpen: () => {
       if (!canEdit) return;
-      document.getElementById("detChangeSalaryBtn").onclick = () => openChangeSalaryModal(staffRow);
+      const csBtn = document.getElementById("detChangeSalaryBtn");
+      if (csBtn) csBtn.onclick = () => openChangeSalaryModal(staffRow);
       document.getElementById("detEditBtn").onclick = () => openEditStaffModal(staffRow);
       document.getElementById("detDeactivateBtn").onclick = () => toggleStaffActive(staffRow);
     }
@@ -656,6 +676,16 @@ function fmtDate(ymd) {
 
 // recompute every derived number of a row from its raw inputs
 function applyRowCalc(r) {
+  // Guest lecturers: no fixed salary. Nothing is payable until a payment is made,
+  // so due is always 0 and "net" is simply what has been paid for the month.
+  if (r.isGuest) {
+    r.absentDays = 0; r.extraDeduction = 0; r.bonus = 0; r.deductionRemark = "";
+    r.absentDeduction = 0; r.deduction = 0;
+    r.netPayable = r.collected;
+    r.due = 0;
+    r.status = r.collected > 0 ? "paid" : "pending";
+    return;
+  }
   r.absentDeduction = r.salary / 30 * r.absentDays;
   r.deduction = r.absentDeduction + r.extraDeduction;
   r.netPayable = r.salary - r.deduction + r.bonus;
@@ -703,10 +733,11 @@ async function loadSalarySheet() {
 
   sheetRowsCache = staffRows.map(s => {
     const histRows = (salHist || []).filter(h => h.staff_id === s.staff_id).sort((a,b) => b.effective_month.localeCompare(a.effective_month));
-    const salary = histRows.length ? parseFloat(histRows[0].salary_amount) : 0;
+    const isGuest = s.staff_type === "guest";
+    const salary = !isGuest && histRows.length ? parseFloat(histRows[0].salary_amount) : 0;
     const adj = (adjustments || []).find(a => a.staff_id === s.staff_id);
     const r = {
-      staff: s, salaryMonth, salary,
+      staff: s, salaryMonth, salary, isGuest,
       absentDays: adj ? parseFloat(adj.absent_days) || 0 : 0,
       extraDeduction: adj ? parseFloat(adj.extra_deduction) || 0 : 0,
       deductionRemark: adj ? (adj.deduction_remark || "") : "",
@@ -787,17 +818,17 @@ function renderSalarySheet() {
             <tr data-staff-id="${s.staff_id}">
               <td>${escapeHtml(s.staff_name)}${tags.length ? `<span class="muted-tag">${tags.join(" · ")}</span>` : ""}</td>
               <td>${escapeHtml(s.departments?.department_name || "-")}</td>
-              <td>${r.salary.toFixed(2)}</td>
-              <td><input class="input num-input absent-input" type="number" min="0" step="0.5" value="${r.absentDays}" /></td>
+              <td>${r.isGuest ? '<span class="muted-tag">Variable</span>' : r.salary.toFixed(2)}</td>
+              <td><input class="input num-input absent-input" type="number" min="0" step="0.5" value="${r.absentDays}" ${r.isGuest ? "disabled" : ""} /></td>
               <td class="ded-cell">${r.absentDeduction.toFixed(2)}</td>
-              <td><input class="input num-input extra-input" type="number" min="0" step="0.01" value="${r.extraDeduction}" /></td>
-              <td><input class="input remark-input remark-in" type="text" placeholder="Reason (required if extra ded.)" value="${escapeHtml(r.deductionRemark)}" /></td>
-              <td><input class="input num-input bonus-input" type="number" min="0" step="0.01" value="${r.bonus}" /></td>
+              <td><input class="input num-input extra-input" type="number" min="0" step="0.01" value="${r.extraDeduction}" ${r.isGuest ? "disabled" : ""} /></td>
+              <td><input class="input remark-input remark-in" type="text" placeholder="Reason (required if extra ded.)" value="${escapeHtml(r.deductionRemark)}" ${r.isGuest ? "disabled" : ""} /></td>
+              <td><input class="input num-input bonus-input" type="number" min="0" step="0.01" value="${r.bonus}" ${r.isGuest ? "disabled" : ""} /></td>
               <td class="net-cell">${r.netPayable.toFixed(2)}</td>
               <td>${r.collected.toFixed(2)}</td>
               <td class="due-cell">${r.due.toFixed(2)}</td>
               <td class="status-cell">${statusBadge(r.status)}</td>
-              <td><button class="btn btn-primary btn-sm save-adj-btn">Save</button></td>
+              <td>${r.isGuest ? "" : '<button class="btn btn-primary btn-sm save-adj-btn">Save</button>'}</td>
             </tr>`;
           }).join("")}
         </tbody>
@@ -810,6 +841,7 @@ function renderSalarySheet() {
   area.querySelectorAll("tr[data-staff-id]").forEach(tr => {
     const staffId = tr.dataset.staffId;
     const rowData = rows.find(r => r.staff.staff_id === staffId);
+    if (rowData.isGuest) return;   // guest lecturers: nothing to edit on the sheet
     const absentInput = tr.querySelector(".absent-input");
     const extraInput = tr.querySelector(".extra-input");
     const remarkInput = tr.querySelector(".remark-in");
@@ -953,7 +985,7 @@ async function handleBulkFile(file) {
 
   const colIdx = {};
   grid[0].forEach((h, i) => { const f = BULK_HEADERS[String(h).toLowerCase().replace(/[^a-z0-9]/g, "")]; if (f && !(f in colIdx)) colIdx[f] = i; });
-  const missing = ["staff_name", "joining_date", "salary"].filter(f => !(f in colIdx));
+  const missing = ["staff_name", "joining_date"].filter(f => !(f in colIdx));
   if (missing.length) {
     out.innerHTML = `<div class="empty-state"><p>Missing required column(s): <strong>${missing.join(", ")}</strong>. Download the template to see the expected headers.</p></div>`;
     return;
@@ -970,11 +1002,11 @@ async function handleBulkFile(file) {
     o.type = parseBulkType(get(r, "staff_type"));
     o.joinDate = parseBulkDate(get(r, "joining_date"));
     const sal = parseFloat(get(r, "salary").replace(/[^0-9.\-]/g, ""));
-    o.salary = sal;
+    o.salary = o.type === "guest" ? 0 : sal;
     if (!o.name) o.errors.push("Name missing");
     if (!o.type) o.errors.push("Invalid type");
     if (!o.joinDate) o.errors.push("Invalid joining date");
-    if (isNaN(sal) || sal < 0) o.errors.push("Invalid salary");
+    if (o.type !== "guest" && (isNaN(sal) || sal < 0)) o.errors.push("Invalid salary");
 
     if (!o.errors.length) {
       const key = o.name.toLowerCase() + "|" + (o.mobile || o.joinDate);
@@ -1005,7 +1037,7 @@ function renderBulkPreview() {
               <td>${r.line}</td><td>${escapeHtml(r.name || "-")}</td><td>${escapeHtml(r.mobile || "-")}</td>
               <td>${r.type ? staffTypeLabel(r.type) : "-"}</td>
               <td>${escapeHtml(r.deptName || "-")}${r.newDept && !r.errors.length ? ' <em style="opacity:.7">(new)</em>' : ""}</td>
-              <td>${r.joinDate || "-"}</td><td>${isNaN(r.salary) ? "-" : r.salary}</td>
+              <td>${r.joinDate || "-"}</td><td>${r.type === "guest" ? "Variable" : (isNaN(r.salary) ? "-" : r.salary)}</td>
               <td>${r.errors.length ? `<span class="row-err">${r.errors.join(", ")}</span>`
                    : r.dup ? `<span style="opacity:.7">Duplicate – skipped</span>` : `<span class="row-ok">Ready</span>`}</td>
             </tr>`).join("")}
@@ -1057,11 +1089,17 @@ async function runBulkImport() {
       await loadStaffList(); reset(); return;
     }
     // match inserted rows back to input rows (same order)
-    const salRecs = await Promise.all(inserted.map((s, k) => withAuditStamp({
-      staff_id: s.staff_id, salary_amount: ready[i + k].salary, effective_month: s.joining_date.slice(0, 7) + "-01"
+    // guest lecturers have no fixed salary -> no salary history row
+    const salSrc = inserted.map((s, k) => ({ s, r: ready[i + k] })).filter(p => p.r.type !== "guest");
+    const salRecs = await Promise.all(salSrc.map(p => withAuditStamp({
+      staff_id: p.s.staff_id, salary_amount: p.r.salary, effective_month: p.s.joining_date.slice(0, 7) + "-01"
     }, { isNew: true })));
-    const { data: salIns, error: salErr } = await supabaseClient.from("staff_salary_history").insert(salRecs).select();
-    if (salErr) showToast("Some starting salaries failed: " + salErr.message, "error");
+    let salIns = [];
+    if (salRecs.length) {
+      const res = await supabaseClient.from("staff_salary_history").insert(salRecs).select();
+      if (res.error) showToast("Some starting salaries failed: " + res.error.message, "error");
+      salIns = res.data || [];
+    }
     await Promise.all([
       ...inserted.map((s, k) => logAudit("staff", s.staff_id, "insert", null, chunk[k])),
       ...(salIns || []).map((h, k) => logAudit("staff_salary_history", h.salary_history_id, "insert", null, salRecs[k]))
