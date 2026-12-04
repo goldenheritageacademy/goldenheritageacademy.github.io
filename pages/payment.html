@@ -143,7 +143,7 @@ async function init() {
   if (!acc.profile) return;
   const [a, b, c] = await Promise.all([
     supabaseClient.from("voucher_categories").select("*, voucher_heads(name)").order("name"),
-    supabaseClient.from("staff").select("staff_id, staff_name, is_active").eq("is_active", true).order("staff_name"),
+    supabaseClient.from("staff").select("staff_id, staff_name, is_active, staff_type").eq("is_active", true).order("staff_name"),
     supabaseClient.from("creditors").select("*").order("name")
   ]);
   cats = a.data || []; staff = b.data || []; creds = c.data || [];
@@ -291,6 +291,13 @@ async function dueBox() {
   const s = findStaff($("estaff_id").value), m = $("emonth").value, box = $("dueArea");
   if (!s || !m) { box.innerHTML = ""; return; }
   const sm = m + "-01";
+  // Guest lecturer: no fixed salary, any amount is accepted, nothing is ever due
+  if (s.staff_type === "guest") {
+    const { data: gp } = await supabaseClient.from("salary_payments").select("*").eq("staff_id", s.staff_id).eq("salary_month", sm);
+    const paid = (gp || []).reduce((a, p) => a + parseFloat(p.amount) + parseFloat(p.discount), 0);
+    box.innerHTML = `<div class="due-box">Guest lecture — no fixed salary, enter any amount for this month. | Paid so far ${inr(paid)} | <b>Due ${inr(0)}</b></div>`;
+    return;
+  }
   const [{ data: h }, { data: adj }, { data: pays }] = await Promise.all([
     supabaseClient.from("staff_salary_history").select("*").eq("staff_id", s.staff_id).lte("effective_month", sm).order("effective_month", { ascending: false }).limit(1),
     supabaseClient.from("salary_month_adjustments").select("*").eq("staff_id", s.staff_id).eq("salary_month", sm).maybeSingle(),
@@ -476,9 +483,9 @@ async function editV(no) {
   const { data: g, error } = await supabaseClient.from("general_vouchers").select("*").eq("voucher_no", no).single();
   if (error || !g) { showToast("Could not load voucher.", "error"); return; }
   const t = g.voucher_type, c = T[t];
-  const { data: r, error: e2 } = await supabaseClient.from(c.tbl).select(t === "salary" ? "*, staff(staff_name)" : "*").eq(c.id, g.source_id).single();
+  const { data: r, error: e2 } = await supabaseClient.from(c.tbl).select(t === "salary" ? "*, staff(staff_name, staff_type)" : "*").eq(c.id, g.source_id).single();
   if (e2 || !r) { showToast("Could not load voucher.", "error"); return; }
-  if (t === "salary" && r.staff && !staff.some(s => s.staff_id === r.staff_id)) staff.push({ staff_id: r.staff_id, staff_name: r.staff.staff_name });
+  if (t === "salary" && r.staff && !staff.some(s => s.staff_id === r.staff_id)) staff.push({ staff_id: r.staff_id, staff_name: r.staff.staff_name, staff_type: r.staff.staff_type });
   const v = t === "cash" ? { date: r.voucher_date, category_id: r.category_id, paid_to: r.paid_to, amount: r.amount, mode: r.payment_mode, description: r.description, remark: r.remark }
     : t === "creditor" ? { date: r.payment_date, creditor_id: r.creditor_id, amount: r.amount, mode: r.payment_mode, remark: r.remark }
     : { date: r.payment_date, staff_id: r.staff && r.staff.staff_name, month: String(r.salary_month).slice(0, 7), amount: r.amount, discount: r.discount, mode: r.mode, remark: r.remark };
