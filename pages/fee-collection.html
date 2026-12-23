@@ -280,16 +280,24 @@ function computeMonthlyLedger(student, monthlyRates, monthlyReceipts, today){
     const billed = monthEnd >= activeStart && monthStart <= billedEnd;
     ledger[ymKey(y,m)] = { y,m,rate,status:"inactive",due:0,paid:0,billed };
   }
-  for (const r of monthlyReceipts.filter(r => feeSessionsMatch(r.target_session || session, session, student.class))) {
+  // Apply receipts oldest first, so an earlier part-payment fills its month
+  // before a later payment tops it up (the query returns newest first).
+  const orderedReceipts = monthlyReceipts
+    .filter(r => feeSessionsMatch(r.target_session || session, session, student.class))
+    .sort((a,b) => String(a.received_date||"").localeCompare(String(b.received_date||""))
+      || String(a.recorded_at||"").localeCompare(String(b.recorded_at||"")));
+  for (const r of orderedReceipts) {
     let remaining = Number(r.amount_cash||0)+Number(r.amount_bank||0)+Number(r.amount_phonepe||0)+Number(r.discount||0);
     const months = Array.isArray(r.for_months) ? r.for_months : [];
     if (!months.length) { fifoPool += remaining; continue; }
-    for (const key of months) {
+    for (const key of [...months].sort()) {
       const month = ledger[key];
       if (!month || remaining <= 0) continue;
       const applied = Math.min(month.rate - month.paid, remaining);
       month.paid += applied; remaining -= applied;
     }
+    // Money left after the ticked months is kept, not discarded.
+    fifoPool += Math.max(0, remaining);
   }
   for (const {y,m} of allMonths) {
     const month = ledger[ymKey(y,m)];
@@ -297,8 +305,19 @@ function computeMonthlyLedger(student, monthlyRates, monthlyReceipts, today){
       const applied = Math.min(month.rate - month.paid, fifoPool);
       month.paid += applied; fifoPool -= applied;
     }
+  }
+  // Anything still left over is an advance for upcoming months.
+  for (const {y,m} of allMonths) {
+    const month = ledger[ymKey(y,m)];
+    if (fifoPool > 0 && !month.billed && new Date(y, m - 1, 1) > today && student.status !== "deactivated") {
+      const applied = Math.min(month.rate - month.paid, fifoPool);
+      month.paid += applied; fifoPool -= applied;
+    }
+  }
+  for (const {y,m} of allMonths) {
+    const month = ledger[ymKey(y,m)];
     month.due = month.billed ? Math.max(0, month.rate - month.paid) : 0;
-    month.status = month.due === 0 && month.paid > 0 ? "paid"
+    month.status = month.paid > 0 && month.paid >= month.rate ? "paid"
       : month.paid > 0 ? "partial" : month.billed ? "due" : "inactive";
     totalDue += month.due;
   }
@@ -554,7 +573,7 @@ function renderMonthly() {
   document.getElementById("monthGrid").innerHTML = led.windowMonths.map(mo => `
     <div class="mchip ${mo.status}">
       <span class="m">${mo.label}</span>
-      ${mo.status==="paid" ? "Paid" : mo.status==="inactive" ? (mo.key>todayStr().slice(0,7)?"Upcoming":"Inactive") : money(mo.due)+" due"}
+      ${mo.status==="paid" ? "Paid" : mo.status==="inactive" ? (mo.key>todayStr().slice(0,7)?"Upcoming":"Inactive") : mo.status==="partial" && !mo.due ? money(led.ledgerByKey[mo.key].rate - led.ledgerByKey[mo.key].paid)+" balance" : money(mo.due)+" due"}
     </div>`).join("");
 
   const hist = ctx.monthlyReceipts;
@@ -578,11 +597,11 @@ function renderMonthly() {
 
 function openMonthlyModal() {
   const led = ctx.monthlyLedger;
-  const pickMonths = led.windowMonths.filter(mo => mo.status === "due" || mo.status === "partial" || mo.key > todayStr().slice(0,7));
+  const pickMonths = led.windowMonths.filter(mo => mo.status === "due" || mo.status === "partial" || (mo.key > todayStr().slice(0,7) && mo.status !== "paid"));
   const pickList = pickMonths.map(mo => `
     <label>
       <span><input type="checkbox" class="monthPick" value="${mo.key}" /> ${MONTH_NAMES[mo.m-1]} ${mo.y}${mo.key > todayStr().slice(0,7) ? " (advance)" : ""}</span>
-      <span>${money(mo.due || led.ledgerByKey[mo.key].rate)}</span>
+      <span>${money(mo.due || led.ledgerByKey[mo.key].rate - led.ledgerByKey[mo.key].paid)}</span>
     </label>`).join("") || "<p>No pending months — this will be recorded as an advance payment.</p>";
 
   openModal({
@@ -609,7 +628,7 @@ function openMonthlyModal() {
         let remaining = total;
         document.querySelectorAll(".monthPick").forEach((cb, i) => {
           const mo = pickMonths[i];
-          const due = mo.due || led.ledgerByKey[mo.key].rate;
+          const due = mo.due || led.ledgerByKey[mo.key].rate - led.ledgerByKey[mo.key].paid;
           if (remaining >= due && due > 0) { cb.checked = true; remaining -= due; }
           else if (remaining > 0) { cb.checked = true; remaining = 0; }
           else { cb.checked = false; }
